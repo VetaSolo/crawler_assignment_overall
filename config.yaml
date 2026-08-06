@@ -1,0 +1,32 @@
+# Example configuration for AdvancedCrawler (Day 7)
+
+start_urls:
+  - https://example.com
+
+# Optional sitemap seeds (merged with start_urls)
+sitemaps: []
+
+max_pages: 30
+max_depth: 1
+max_concurrent: 3
+max_per_domain: 1
+requests_per_second: 1.5
+min_delay: 0.3
+jitter: 0.1
+respect_robots: true
+same_domain_only: true
+include_patterns: []
+exclude_patterns:
+  - '\.(pdf|zip|jpg|png|gif)(\?|$)'
+max_retries: 3
+user_agent: AsyncCrawlerBot/1.0
+output_dir: output
+
+storage:
+  json: true
+  csv: true
+  sqlite: true
+
+logging:
+  level: INFO
+  file: logs/crawler.log
