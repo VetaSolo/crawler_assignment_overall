@@ -402,10 +402,11 @@ class RobotsParser:
         root = f"{parsed.scheme}://{parsed.netloc}"
         return urljoin(root + "/", "robots.txt")
 
-    async def fetch_robots(self, base_url: str, session) -> dict:
+    async def fetch_robots(self, base_url: str, session=None) -> dict:
         """
-        Download robots.txt for the domain of ``base_url`` using an aiohttp session.
+        Download robots.txt for the domain of ``base_url``.
 
+        ``session`` is optional — if omitted, a temporary ClientSession is created.
         Returns a dict with keys: domain, url, ok, text, cached.
         """
         parsed = urlparse(base_url)
@@ -420,6 +421,9 @@ class RobotsParser:
             }
 
         robots_href = self.robots_url(base_url)
+        own_session = session is None
+        if own_session:
+            session = aiohttp.ClientSession()
         try:
             async with session.get(robots_href) as resp:
                 if resp.status >= 400:
@@ -453,6 +457,9 @@ class RobotsParser:
                 "cached": False,
                 "error": str(exc),
             }
+        finally:
+            if own_session and session is not None:
+                await session.close()
 
         rp = RobotFileParser()
         rp.parse(text.splitlines())
@@ -1117,27 +1124,37 @@ class JSONStorage(DataStorage):
         self._buffer: list[dict] = []
         self._buffer_size = 10
         self._saved = 0
+        self._lock = asyncio.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     async def save(self, data: dict) -> None:
         record = standardize_record(data)
-        self._buffer.append(record)
-        if len(self._buffer) >= self._buffer_size:
-            await self.flush()
+        async with self._lock:
+            self._buffer.append(record)
+            if len(self._buffer) >= self._buffer_size:
+                await self._flush_unlocked()
 
     async def flush(self) -> None:
+        async with self._lock:
+            await self._flush_unlocked()
+
+    async def _flush_unlocked(self) -> None:
+        """Flush buffer; caller must hold ``self._lock``."""
         if not self._buffer:
             return
+        batch = list(self._buffer)
+        self._buffer.clear()
         lines = [
             json.dumps(item, ensure_ascii=False, indent=self.indent) + "\n"
-            for item in self._buffer
+            for item in batch
         ]
         try:
             async with aiofiles.open(self.path, "a", encoding="utf-8") as f:
                 await f.writelines(lines)
-            self._saved += len(self._buffer)
-            self._buffer.clear()
+            self._saved += len(batch)
         except Exception as exc:  # noqa: BLE001
+            # Put unwritten records back so a later flush can retry.
+            self._buffer = batch + self._buffer
             logger.warning("⚠️  JSONStorage write failed: %s", exc)
             raise
 
@@ -1190,6 +1207,7 @@ class CSVStorage(DataStorage):
         self._buffer: list[dict] = []
         self._buffer_size = 10
         self._saved = 0
+        self._lock = asyncio.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def _row(self, record: dict) -> dict[str, Any]:
@@ -1206,13 +1224,21 @@ class CSVStorage(DataStorage):
         }
 
     async def save(self, data: dict) -> None:
-        self._buffer.append(standardize_record(data))
-        if len(self._buffer) >= self._buffer_size:
-            await self.flush()
+        async with self._lock:
+            self._buffer.append(standardize_record(data))
+            if len(self._buffer) >= self._buffer_size:
+                await self._flush_unlocked()
 
     async def flush(self) -> None:
+        async with self._lock:
+            await self._flush_unlocked()
+
+    async def _flush_unlocked(self) -> None:
+        """Flush buffer; caller must hold ``self._lock``."""
         if not self._buffer:
             return
+        batch = list(self._buffer)
+        self._buffer.clear()
         buf = io.StringIO()
         writer = csv.DictWriter(
             buf,
@@ -1223,14 +1249,14 @@ class CSVStorage(DataStorage):
         if not self._header_written:
             writer.writeheader()
             self._header_written = True
-        for item in self._buffer:
+        for item in batch:
             writer.writerow(self._row(item))
         try:
             async with aiofiles.open(self.path, "a", encoding=self.encoding, newline="") as f:
                 await f.write(buf.getvalue())
-            self._saved += len(self._buffer)
-            self._buffer.clear()
+            self._saved += len(batch)
         except Exception as exc:  # noqa: BLE001
+            self._buffer = batch + self._buffer
             logger.warning("⚠️  CSVStorage write failed: %s", exc)
             raise
 
@@ -1286,6 +1312,7 @@ class SQLiteStorage(DataStorage):
         self._db: Optional[aiosqlite.Connection] = None
         self._buffer: list[dict] = []
         self._saved = 0
+        self._lock = asyncio.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     async def init_db(self) -> None:
@@ -1323,13 +1350,21 @@ class SQLiteStorage(DataStorage):
         return self._db
 
     async def save(self, data: dict) -> None:
-        self._buffer.append(standardize_record(data))
-        if len(self._buffer) >= self.batch_size:
-            await self.flush()
+        async with self._lock:
+            self._buffer.append(standardize_record(data))
+            if len(self._buffer) >= self.batch_size:
+                await self._flush_unlocked()
 
     async def flush(self) -> None:
+        async with self._lock:
+            await self._flush_unlocked()
+
+    async def _flush_unlocked(self) -> None:
+        """Flush buffer; caller must hold ``self._lock``."""
         if not self._buffer:
             return
+        batch = list(self._buffer)
+        self._buffer.clear()
         db = await self._ensure()
         rows = [
             (
@@ -1343,7 +1378,7 @@ class SQLiteStorage(DataStorage):
                 r.get("content_type"),
                 r.get("error"),
             )
-            for r in self._buffer
+            for r in batch
         ]
         try:
             await db.executemany(
@@ -1363,9 +1398,9 @@ class SQLiteStorage(DataStorage):
                 rows,
             )
             await db.commit()
-            self._saved += len(self._buffer)
-            self._buffer.clear()
+            self._saved += len(batch)
         except Exception as exc:  # noqa: BLE001
+            self._buffer = batch + self._buffer
             logger.warning("⚠️  SQLiteStorage write failed: %s", exc)
             raise
 
@@ -1464,14 +1499,22 @@ class SitemapParser:
         self.max_urls = max_urls
         self._visited_sitemaps: set[str] = set()
 
-    async def fetch_sitemap(self, sitemap_url: str, session) -> list[str]:
+    async def fetch_sitemap(self, sitemap_url: str, session=None) -> list[str]:
         """
         Download ``sitemap_url`` and return all page URLs.
 
+        ``session`` is optional — if omitted, a temporary ClientSession is created.
         Recursively follows sitemap indexes up to ``max_sitemaps``.
         """
         self._visited_sitemaps.clear()
-        return await self._fetch_recursive(sitemap_url, session)
+        own_session = session is None
+        if own_session:
+            session = aiohttp.ClientSession()
+        try:
+            return await self._fetch_recursive(sitemap_url, session)
+        finally:
+            if own_session and session is not None:
+                await session.close()
 
     async def _fetch_recursive(self, sitemap_url: str, session) -> list[str]:
         if sitemap_url in self._visited_sitemaps:
@@ -1834,6 +1877,8 @@ class AsyncCrawler:
         self._domain_errors: dict[str, int] = {}
         self._crawl_start: float = 0.0
         self._pages_done: int = 0
+        self._pages_reserved: int = 0
+        self._pages_lock = asyncio.Lock()
         self._storage_errors = 0
 
     def _timeout_for_attempt(self, attempt: int) -> aiohttp.ClientTimeout:
@@ -2062,6 +2107,7 @@ class AsyncCrawler:
         self.processed_urls.clear()
         self.queue = CrawlerQueue()
         self._pages_done = 0
+        self._pages_reserved = 0
         self._storage_errors = 0
         self._crawl_start = time.monotonic()
         self.url_filter.seed_domains(start_urls)
@@ -2098,11 +2144,27 @@ class AsyncCrawler:
         logger.info("Circuit breaker: %s", self.circuit_breaker.get_stats())
         return results
 
+    async def _claim_page_slot(self, url: str, max_pages: int) -> bool:
+        """
+        Atomically mark ``url`` visited and reserve a page slot.
+
+        Returns False if the URL was already visited or ``max_pages`` is reached.
+        """
+        async with self._pages_lock:
+            if url in self.visited_urls:
+                return False
+            if self._pages_reserved >= max_pages:
+                return False
+            self.visited_urls.add(url)
+            self._pages_reserved += 1
+            return True
+
     async def _worker(self, depth_limit: int, max_pages: int) -> None:
         idle_rounds = 0
         while True:
-            if self._pages_done >= max_pages:
-                return
+            async with self._pages_lock:
+                if self._pages_reserved >= max_pages:
+                    return
 
             url = await self.queue.get_next(wait=True, timeout=0.3)
             if url is None:
@@ -2112,12 +2174,13 @@ class AsyncCrawler:
                 continue
             idle_rounds = 0
 
-            if url in self.visited_urls:
+            if not await self._claim_page_slot(url, max_pages):
+                async with self._pages_lock:
+                    at_limit = self._pages_reserved >= max_pages
+                if at_limit:
+                    return
                 continue
-            if self._pages_done >= max_pages:
-                return
 
-            self.visited_urls.add(url)
             depth = self.queue.get_depth(url)
 
             try:
@@ -2156,32 +2219,24 @@ class AsyncCrawler:
             await self.queue.add_url(norm, priority=0, depth=depth)
 
     async def _save_results(self, path: str | Path, results: list[dict]) -> None:
+        """Persist full standardized crawl pages (+ meta) to JSON."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        pages = [standardize_record(p) for p in results]
         payload = {
-            "count": len(results),
+            "count": len(pages),
             "failed": self.failed_urls,
             "rate": self.rate_limiter.get_stats(),
             "robots": self.robots.get_stats(),
             "errors": self.retry_strategy.stats.get_stats(),
             "circuit": self.circuit_breaker.get_stats(),
             "storage_errors": self._storage_errors,
-            "pages": [
-                {
-                    "url": p.get("url"),
-                    "title": p.get("title"),
-                    "text_length": p.get("text_length"),
-                    "links_count": p.get("links_count"),
-                    "images_count": p.get("images_count"),
-                }
-                for p in results
-            ],
+            "pages": pages,
         }
-        import aiofiles
 
         async with aiofiles.open(path, "w", encoding="utf-8") as f:
             await f.write(json.dumps(payload, ensure_ascii=False, indent=2))
-        logger.info("💾 saved results → %s", path)
+        logger.info("💾 saved results → %s (%d pages)", path, len(pages))
 
     async def close(self) -> None:
         if self.storage is not None:
@@ -2429,14 +2484,12 @@ class AdvancedCrawler:
         if not sitemap_urls:
             return []
         session = self.crawler._session
-        if session is None:
-            return []
         found: list[str] = []
         for sm in sitemap_urls:
+            # Prefer shared crawler session; SitemapParser can open its own if needed.
             urls = await self.sitemap_parser.fetch_sitemap(sm, session)
             found.extend(urls)
             logger.info("🗺️  sitemap %s → %d URLs", sm, len(urls))
-        # Dedup
         seen: set[str] = set()
         unique: list[str] = []
         for u in found:
