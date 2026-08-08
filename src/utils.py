@@ -59,13 +59,27 @@ def setup_logging(
 
 @contextmanager
 def timer() -> Iterator[dict[str, float]]:
-    """Context manager that records elapsed seconds in ``result['elapsed']``."""
-    result: dict[str, float] = {"elapsed": 0.0}
+    """Context manager that records elapsed seconds in ``result['elapsed']``.
+
+    ``result['elapsed']`` is live while the block runs (time so far) and is
+    frozen to the total at exit.
+    """
     start = time.perf_counter()
+
+    class _LiveElapsed(dict):
+        _frozen = False
+
+        def __getitem__(self, key):
+            if key == "elapsed" and not self._frozen:
+                return time.perf_counter() - start
+            return dict.__getitem__(self, key)
+
+    result = _LiveElapsed(elapsed=0.0)
     try:
         yield result
     finally:
-        result["elapsed"] = time.perf_counter() - start
+        result._frozen = True
+        dict.__setitem__(result, "elapsed", time.perf_counter() - start)
 
 
 def format_progress(

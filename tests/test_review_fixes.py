@@ -6,18 +6,47 @@ import asyncio
 import json
 from pathlib import Path
 from unittest.mock import patch
+from urllib.robotparser import RobotFileParser
 
 import pytest
 
 from main import (
     AsyncCrawler,
+    CrawlerStats,
     CSVStorage,
+    FetchResult,
+    FetchStatus,
     JSONStorage,
     RobotsParser,
     SitemapParser,
     SQLiteStorage,
     standardize_record,
 )
+
+
+def _page(url: str, links: list[str] | None = None, **extra) -> dict:
+    """Minimal parsed-page dict as produced by fetch_and_parse."""
+    links = links or []
+    page = {
+        "url": url,
+        "title": "T",
+        "text": "body",
+        "text_length": 4,
+        "links": links,
+        "links_count": len(links),
+        "metadata": {},
+        "images": [],
+        "images_count": 0,
+        "headings": [],
+        "tables": [],
+        "lists": [],
+        "warnings": [],
+        "error": None,
+        "status_code": 200,
+        "content_type": "text/html",
+    }
+    page.update(extra)
+    return page
 
 
 async def test_max_pages_respected_with_high_concurrency() -> None:
@@ -247,3 +276,201 @@ async def test_save_path_writes_full_standardized_pages(tmp_path: Path) -> None:
     assert page["links"] == ["https://example.com/a"]
     assert page["metadata"]["description"] == "demo"
     assert page["status_code"] == 200
+
+
+# ---------------------------------------------------------------------------
+# Second review round
+# ---------------------------------------------------------------------------
+
+
+async def test_workers_survive_slow_page_processing() -> None:
+    """
+    Workers must not exit while another worker is still processing a page:
+    a slow parse/persist can still enqueue new links afterwards, and crawling
+    of those links must stay parallel.
+    """
+    crawler = AsyncCrawler(
+        max_concurrent=3,
+        max_depth=2,
+        respect_robots=False,
+        requests_per_second=1000,
+        min_delay=0,
+        jitter=0,
+        max_retries=0,
+    )
+
+    calls = 0
+    in_parallel = 0
+    max_parallel = 0
+
+    async def fake_parse(url: str):
+        nonlocal calls, in_parallel, max_parallel
+        calls += 1
+        first = calls == 1
+        in_parallel += 1
+        max_parallel = max(max_parallel, in_parallel)
+        # First page is slow (longer than the idle-exit window of ~0.9s);
+        # only after it finishes do new links appear.
+        await asyncio.sleep(1.2 if first else 0.4)
+        in_parallel -= 1
+        links = (
+            [f"https://example.com/p{i}" for i in range(4)] if first else []
+        )
+        return _page(url, links)
+
+    with patch.object(crawler, "fetch_and_parse", side_effect=fake_parse):
+        results = await crawler.crawl(
+            start_urls=["https://example.com/"],
+            max_pages=10,
+            max_depth=2,
+            same_domain_only=True,
+        )
+    await crawler.close()
+
+    assert len(results) == 5  # start page + 4 links
+    # The 4 link pages must have been fetched in parallel by surviving workers.
+    assert max_parallel >= 2
+
+
+async def test_failed_status_codes_counted_in_stats() -> None:
+    crawler = AsyncCrawler(
+        max_concurrent=2,
+        max_depth=0,
+        respect_robots=False,
+        requests_per_second=1000,
+        min_delay=0,
+        jitter=0,
+        max_retries=0,
+    )
+
+    async def fake_parse(url: str):
+        if url.endswith("/missing"):
+            return _page(
+                url,
+                error="PermanentError: HTTP 404",
+                status_code=404,
+                content_type=None,
+            )
+        return _page(url)
+
+    with patch.object(crawler, "fetch_and_parse", side_effect=fake_parse):
+        await crawler.crawl(
+            start_urls=["https://example.com/ok", "https://example.com/missing"],
+            max_pages=10,
+            max_depth=0,
+        )
+    await crawler.close()
+
+    assert crawler.failed_status_codes == {"https://example.com/missing": 404}
+
+    stats = CrawlerStats()
+    stats.merge_from_crawler(crawler)
+    assert stats.status_codes[404] == 1
+    assert stats.status_codes[200] == 1
+
+
+async def test_robots_checked_for_rotated_user_agent() -> None:
+    """robots.txt must be evaluated for the UA actually sent with the request."""
+    crawler = AsyncCrawler(
+        respect_robots=True,
+        rotate_user_agent=True,
+        user_agents=["BadBot/1.0"],
+        requests_per_second=1000,
+        min_delay=0,
+        jitter=0,
+        max_retries=0,
+    )
+
+    rules = "User-agent: BadBot\nDisallow: /\n\nUser-agent: *\nAllow: /\n"
+    rp = RobotFileParser()
+    rp.parse(rules.splitlines())
+    # Preload robots cache so no network fetch happens; the request itself is
+    # blocked before any HTTP call is made.
+    crawler.robots._parsers["example.com"] = rp
+
+    # Sanity: the default UA is allowed, only BadBot is disallowed.
+    assert crawler.robots.can_fetch("https://example.com/page", "AsyncCrawlerBot")
+
+    with patch.object(crawler, "_pick_user_agent", return_value="BadBot/1.0"):
+        result = await crawler._fetch_once("https://example.com/page")
+
+    assert result.error == "Blocked by robots.txt"
+    await crawler.close()
+
+
+async def test_content_type_taken_from_response() -> None:
+    crawler = AsyncCrawler(respect_robots=False, max_retries=0)
+
+    async def fake_json(url: str) -> FetchResult:
+        return FetchResult(
+            url=url,
+            status=FetchStatus.SUCCESS,
+            content='{"a": 1}',
+            status_code=200,
+            content_type="application/json",
+        )
+
+    with patch.object(crawler, "fetch_url_detailed", side_effect=fake_json):
+        page = await crawler.fetch_and_parse("https://api.example.com/data")
+
+    # Non-HTML responses keep the real content type and are NOT parsed as HTML.
+    assert page["content_type"] == "application/json"
+    assert page["error"] is None
+    assert page["text"] == '{"a": 1}'
+    assert page["links"] == []
+
+    async def fake_html(url: str) -> FetchResult:
+        return FetchResult(
+            url=url,
+            status=FetchStatus.SUCCESS,
+            content="<html><head><title>Hi</title></head><body>x</body></html>",
+            status_code=200,
+            content_type="text/html",
+        )
+
+    with patch.object(crawler, "fetch_url_detailed", side_effect=fake_html):
+        page = await crawler.fetch_and_parse("https://example.com/")
+
+    assert page["content_type"] == "text/html"
+    assert page["title"] == "Hi"
+    await crawler.close()
+
+
+async def test_timer_elapsed_is_live_inside_block() -> None:
+    """
+    ``t['elapsed']`` must reflect time-so-far when read inside the block
+    (fetch logs and FetchResult.elapsed_seconds rely on this), and the final
+    value after the block must be >= the inside reading.
+    """
+    from utils import timer
+
+    with timer() as t:
+        await asyncio.sleep(0.05)
+        inside = t["elapsed"]
+    assert inside >= 0.04, f"live elapsed was {inside:.4f}s, expected ~0.05s"
+    assert t["elapsed"] >= inside
+
+
+async def test_json_storage_indented_output_readable(tmp_path: Path) -> None:
+    """With indent set, records span multiple lines but load_all/count still work."""
+    store = JSONStorage(tmp_path / "pretty.json", indent=2)
+    for i in range(7):
+        await store.save(
+            {
+                "url": f"https://example.com/{i}",
+                "title": f"T{i}",
+                "text": "x",
+                "links": [],
+                "metadata": {"i": i},
+                "status_code": 200,
+            }
+        )
+    await store.close()
+
+    raw = (tmp_path / "pretty.json").read_text(encoding="utf-8")
+    assert raw.count("\n") > 7  # actually pretty-printed
+
+    rows = await store.load_all()
+    assert len(rows) == 7
+    assert {r["url"] for r in rows} == {f"https://example.com/{i}" for i in range(7)}
+    assert await store.count() == 7

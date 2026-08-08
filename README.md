@@ -18,6 +18,16 @@ python crawler.py --urls https://example.com --max-pages 20 --output output/repo
 python crawler.py --config config.yaml
 ```
 
+## Демо по дням
+
+```bash
+python src/main.py demo1    # День 1: параллельная vs последовательная загрузка (тайминги)
+python src/main.py demo2    # День 2: парсинг HTML, структурированный вывод
+python src/main.py demo34   # Дни 3–4: обход с очередью, robots, rate limit
+python src/main.py demo56   # Дни 5–6: retries + сохранение в JSON/CSV/SQLite
+python src/main.py demo7    # День 7: AdvancedCrawler + отчёты (по умолчанию)
+```
+
 ## Структура
 
 ```
@@ -89,4 +99,8 @@ filters, retries, storage (json/csv/sqlite), logging.
 ```bash
 pytest tests -v
 pytest tests -v -m "not network"
+
+# перф-тесты (день 7 §10): масштабируемость 100/500/1000 страниц,
+# память (tracemalloc), async vs синхронный последовательный обход
+pytest tests/test_performance.py -v
 ```

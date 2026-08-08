@@ -27,6 +27,7 @@ class FetchResult:
     status_code: Optional[int] = None
     error: Optional[str] = None
     elapsed_seconds: float = 0.0
+    content_type: Optional[str] = None
 
     @property
     def ok(self) -> bool:

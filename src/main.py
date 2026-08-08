@@ -1083,7 +1083,7 @@ def standardize_record(data: dict[str, Any], *, status_code: Optional[int] = Non
         "metadata": metadata if isinstance(metadata, dict) else {},
         "crawled_at": crawled_at,
         "status_code": status_code if status_code is not None else data.get("status_code"),
-        "content_type": data.get("content_type") or "text/html",
+        "content_type": data.get("content_type") or "",
         "error": data.get("error"),
         "text_length": data.get("text_length", len(data.get("text") or "")),
         "links_count": data.get("links_count", len(links) if isinstance(links, list) else 0),
@@ -1162,26 +1162,26 @@ class JSONStorage(DataStorage):
         await self.flush()
 
     async def count(self) -> int:
-        await self.flush()
-        if not self.path.exists():
-            return 0
-        n = 0
-        async with aiofiles.open(self.path, "r", encoding="utf-8") as f:
-            async for line in f:
-                if line.strip():
-                    n += 1
-        return n
+        return len(await self.load_all())
 
     async def load_all(self) -> list[dict]:
+        """Read back all records; works for both compact JSONL and indented output."""
         await self.flush()
         if not self.path.exists():
             return []
-        rows: list[dict] = []
         async with aiofiles.open(self.path, "r", encoding="utf-8") as f:
-            async for line in f:
-                line = line.strip()
-                if line:
-                    rows.append(json.loads(line))
+            content = await f.read()
+        decoder = json.JSONDecoder()
+        rows: list[dict] = []
+        idx = 0
+        end = len(content)
+        while idx < end:
+            while idx < end and content[idx] in " \t\r\n":
+                idx += 1
+            if idx >= end:
+                break
+            obj, idx = decoder.raw_decode(content, idx)
+            rows.append(obj)
         return rows
 
 
@@ -1667,7 +1667,11 @@ class CrawlerStats:
             code = page.get("status_code") or 200
             self.status_codes[int(code)] += 1
             self.domains[urlparse(url).netloc.lower() or "unknown"] += 1
+        failed_codes = getattr(crawler, "failed_status_codes", {})
         for url in crawler.failed_urls:
+            code = failed_codes.get(url)
+            if code is not None:
+                self.status_codes[int(code)] += 1
             self.domains[urlparse(url).netloc.lower() or "unknown"] += 1
         if crawler._crawl_start:
             self.started_at = crawler._crawl_start
@@ -1879,6 +1883,10 @@ class AsyncCrawler:
         self._pages_done: int = 0
         self._pages_reserved: int = 0
         self._pages_lock = asyncio.Lock()
+        # Pages currently being processed end-to-end (fetch + parse + persist +
+        # enqueue), unlike semaphores.active_tasks which only covers the HTTP part.
+        self._in_flight: int = 0
+        self.failed_status_codes: dict[str, int] = {}
         self._storage_errors = 0
 
     def _timeout_for_attempt(self, attempt: int) -> aiohttp.ClientTimeout:
@@ -1894,13 +1902,14 @@ class AsyncCrawler:
             return random.choice(self.user_agents)
         return self.user_agent
 
-    async def _ensure_robots(self, url: str) -> None:
+    async def _ensure_robots(self, url: str, user_agent: Optional[str] = None) -> None:
         if not self.respect_robots or self._session is None:
             return
         domain = domain_of(url)
+        agent = _robots_agent_name(user_agent or self.user_agent)
         if domain not in self.robots._parsers:
             await self.robots.fetch_robots(url, self._session)
-            delay = self.robots.get_crawl_delay(url, _robots_agent_name(self.user_agent))
+            delay = self.robots.get_crawl_delay(url, agent)
             if delay > 0:
                 self.rate_limiter.set_domain_min_delay(domain, delay)
                 logger.info("⏱️  robots Crawl-delay=%.2fs for %s", delay, domain)
@@ -1934,9 +1943,13 @@ class AsyncCrawler:
                 error=f"Circuit breaker open for {domain}",
             )
 
-        await self._ensure_robots(url)
+        # Pick the actual request User-Agent first so robots.txt is checked
+        # for the same agent the request will be sent with (matters with rotation).
+        ua = self._pick_user_agent()
+
+        await self._ensure_robots(url, ua)
         if self.respect_robots and not self.robots.can_fetch(
-            url, _robots_agent_name(self.user_agent)
+            url, _robots_agent_name(ua)
         ):
             return FetchResult(
                 url=url,
@@ -1945,7 +1958,6 @@ class AsyncCrawler:
             )
 
         await self.rate_limiter.acquire(domain)
-        ua = self._pick_user_agent()
         headers = {"User-Agent": ua}
         timeout = self._timeout_for_attempt(attempt)
 
@@ -1977,6 +1989,12 @@ class AsyncCrawler:
                         elapsed = t["elapsed"]
                         self._domain_errors[domain] = 0
                         self.circuit_breaker.record_success(domain)
+                        content_type = (
+                            (response.headers.get("Content-Type") or "")
+                            .split(";")[0]
+                            .strip()
+                            .lower()
+                        )
                         logger.info(
                             "✅ success: %s (HTTP %s, %.2fs, %d bytes)",
                             url,
@@ -1990,6 +2008,7 @@ class AsyncCrawler:
                             content=text,
                             status_code=response.status,
                             elapsed_seconds=elapsed,
+                            content_type=content_type or None,
                         )
                 except asyncio.TimeoutError:
                     elapsed = t["elapsed"]
@@ -2055,10 +2074,22 @@ class AsyncCrawler:
             )
             data = page.to_dict()
             data["status_code"] = result.status_code
+            data["content_type"] = result.content_type
             return data
+
+        content_type = result.content_type or "text/html"
+        # Only run the HTML parser on HTML-like responses; keep raw text otherwise
+        # (JSON, plain text, etc. must not be force-parsed as HTML).
+        if "html" not in content_type:
+            page = ParsedPage(url=url, text=result.content)
+            data = page.to_dict()
+            data["status_code"] = result.status_code
+            data["content_type"] = content_type
+            return data
+
         parsed = await self.parser.parse_html(result.content, url)
         parsed["status_code"] = result.status_code
-        parsed["content_type"] = "text/html"
+        parsed["content_type"] = content_type
         return parsed
 
     async def fetch_and_parse_many(self, urls: list[str]) -> list[dict[str, Any]]:
@@ -2105,9 +2136,11 @@ class AsyncCrawler:
         self.visited_urls.clear()
         self.failed_urls.clear()
         self.processed_urls.clear()
+        self.failed_status_codes.clear()
         self.queue = CrawlerQueue()
         self._pages_done = 0
         self._pages_reserved = 0
+        self._in_flight = 0
         self._storage_errors = 0
         self._crawl_start = time.monotonic()
         self.url_filter.seed_domains(start_urls)
@@ -2169,7 +2202,9 @@ class AsyncCrawler:
             url = await self.queue.get_next(wait=True, timeout=0.3)
             if url is None:
                 idle_rounds += 1
-                if idle_rounds >= 3 and self.semaphores.active_tasks == 0:
+                # Only exit when no worker is still processing a page — an active
+                # worker may yet enqueue new links (parse/persist take time too).
+                if idle_rounds >= 3 and self._in_flight == 0:
                     return
                 continue
             idle_rounds = 0
@@ -2182,32 +2217,39 @@ class AsyncCrawler:
                 continue
 
             depth = self.queue.get_depth(url)
-
+            self._in_flight += 1
             try:
-                page = await self.fetch_and_parse(url)
-            except Exception as exc:  # noqa: BLE001
-                err = f"{type(exc).__name__}: {exc}"
-                self.failed_urls[url] = err
-                self.queue.mark_failed(url, err)
+                await self._process_page(url, depth, depth_limit)
+            finally:
+                self._in_flight -= 1
                 self._pages_done += 1
                 print(self._progress_line(), flush=True)
-                continue
 
-            if page.get("error"):
-                err = str(page["error"])
-                self.failed_urls[url] = err
-                self.queue.mark_failed(url, err)
-            else:
-                self.processed_urls[url] = page
-                self.queue.mark_processed(url, page)
-                await self._persist(page)
-                if depth < depth_limit:
-                    await self._enqueue_links(
-                        page.get("links") or [], depth + 1, from_url=url
-                    )
+    async def _process_page(self, url: str, depth: int, depth_limit: int) -> None:
+        """Fetch, parse, persist one page and enqueue its links."""
+        try:
+            page = await self.fetch_and_parse(url)
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {exc}"
+            self.failed_urls[url] = err
+            self.queue.mark_failed(url, err)
+            return
 
-            self._pages_done += 1
-            print(self._progress_line(), flush=True)
+        if page.get("error"):
+            err = str(page["error"])
+            self.failed_urls[url] = err
+            code = page.get("status_code")
+            if code is not None:
+                self.failed_status_codes[url] = int(code)
+            self.queue.mark_failed(url, err)
+        else:
+            self.processed_urls[url] = page
+            self.queue.mark_processed(url, page)
+            await self._persist(page)
+            if depth < depth_limit:
+                await self._enqueue_links(
+                    page.get("links") or [], depth + 1, from_url=url
+                )
 
     async def _enqueue_links(self, links: list[str], depth: int, *, from_url: str) -> None:
         for link in links:
@@ -2267,6 +2309,95 @@ async def fetch_sequential(crawler: AsyncCrawler, urls: list[str]) -> CrawlStats
 
 
 # ------------------------------------------------------------------ demos
+async def demo_day1() -> None:
+    """Day 1 demo: parallel vs sequential loading of several URLs, with timing."""
+    print("=" * 60)
+    print("Day 1 demo: параллельная загрузка vs последовательная")
+    print("=" * 60)
+    urls = [
+        "https://example.com",
+        "https://example.org",
+        "https://example.net",
+        "https://httpbin.org/delay/1",
+        "https://httpbin.org/delay/2",
+        "https://httpbin.org/status/404",
+        "https://this-domain-does-not-exist.invalid",
+    ]
+
+    async with AsyncCrawler(
+        max_concurrent=5,
+        respect_robots=False,
+        requests_per_second=50,
+        min_delay=0,
+        jitter=0,
+        max_retries=0,
+    ) as crawler:
+        print(f"\nПоследовательная загрузка {len(urls)} URL...")
+        with timer() as t_seq:
+            for url in urls:
+                await crawler.fetch_url_detailed(url)
+
+        print(f"Параллельная загрузка {len(urls)} URL...")
+        with timer() as t_par:
+            results = await asyncio.gather(
+                *[crawler.fetch_url_detailed(url) for url in urls]
+            )
+
+    print("\nСтатусы запросов:")
+    for r in results:
+        mark = "OK " if r.ok else "ERR"
+        print(f"  [{mark}] {r.url} → {r.status_code or r.error}")
+
+    ok = sum(1 for r in results if r.ok)
+    speedup = t_seq["elapsed"] / max(t_par["elapsed"], 1e-9)
+    print(f"\nУспешно: {ok}/{len(urls)}")
+    print(f"Последовательно: {t_seq['elapsed']:.2f}s")
+    print(f"Параллельно:     {t_par['elapsed']:.2f}s")
+    print(f"Ускорение:       x{speedup:.1f}")
+
+
+async def demo_day2() -> None:
+    """Day 2 demo: fetch + parse pages, structured output and stats."""
+    print("=" * 60)
+    print("Day 2 demo: парсинг HTML и извлечение данных")
+    print("=" * 60)
+    urls = [
+        "https://example.com",
+        "https://example.org",
+        "https://httpbin.org/html",
+    ]
+
+    async with AsyncCrawler(
+        max_concurrent=3,
+        respect_robots=False,
+        requests_per_second=50,
+        min_delay=0,
+        jitter=0,
+        max_retries=1,
+    ) as crawler:
+        pages = await crawler.fetch_and_parse_many(urls)
+
+    for page in pages:
+        summary = {
+            "url": page.get("url"),
+            "title": page.get("title"),
+            "text_length": page.get("text_length"),
+            "links_count": page.get("links_count"),
+            "links": (page.get("links") or [])[:5],
+            "images_count": page.get("images_count"),
+            "headings": [h.get("text") for h in (page.get("headings") or [])[:3]],
+            "error": page.get("error"),
+        }
+        print("\n" + json.dumps(summary, ensure_ascii=False, indent=2))
+
+    total_links = sum(p.get("links_count") or 0 for p in pages)
+    total_text = sum(p.get("text_length") or 0 for p in pages)
+    print(
+        f"\nИтого: {len(pages)} страниц, {total_links} ссылок, "
+        f"{total_text} символов текста"
+    )
+
+
 async def demo_day5_day6() -> None:
     print("=" * 60)
     print("Day 5–6 demo: retries + multi storage")
@@ -2660,4 +2791,25 @@ def cli_main(argv: Optional[Sequence[str]] = None) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    import sys
+
+    # Windows consoles with legacy code pages (cp1251/cp866) cannot encode
+    # arrows/emoji — replace unencodable characters instead of crashing.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except AttributeError:
+            pass
+
+    _demos = {
+        "demo1": demo_day1,
+        "demo2": demo_day2,
+        "demo34": demo_day3_day4,
+        "demo56": demo_day5_day6,
+        "demo7": main,
+    }
+    _choice = sys.argv[1] if len(sys.argv) > 1 else "demo7"
+    if _choice not in _demos:
+        print(f"Неизвестное демо '{_choice}'. Доступны: {', '.join(_demos)}")
+        raise SystemExit(2)
+    asyncio.run(_demos[_choice]())
