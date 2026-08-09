@@ -196,13 +196,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
-def load_config(path: str | Path | None = None) -> dict[str, Any]:
-    """Load config from YAML or JSON; merge over defaults."""
-    logger = setup_logging()
-    cfg = dict(DEFAULT_CONFIG)
-    if path is None:
-        return cfg
-
+def read_config_file(path: str | Path) -> dict[str, Any]:
+    """Parse a YAML/JSON config file into a raw dict (no defaults applied)."""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Config not found: {path}")
@@ -227,7 +222,17 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
 
     if not isinstance(data, dict):
         raise ValueError("Config root must be a mapping/object")
+    return data
 
+
+def load_config(path: str | Path | None = None) -> dict[str, Any]:
+    """Load config from YAML or JSON; merge over defaults."""
+    logger = setup_logging()
+    cfg = dict(DEFAULT_CONFIG)
+    if path is None:
+        return cfg
+
+    data = read_config_file(path)
     cfg.update({k: v for k, v in data.items() if v is not None})
     for key in ("storage", "logging"):
         if key in data and isinstance(data[key], dict):

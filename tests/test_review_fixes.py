@@ -14,12 +14,15 @@ from main import (
     AsyncCrawler,
     CrawlerStats,
     CSVStorage,
+    DataStorage,
     FetchResult,
     FetchStatus,
     JSONStorage,
     RobotsParser,
     SitemapParser,
     SQLiteStorage,
+    build_parser,
+    resolve_cli_config,
     standardize_record,
 )
 
@@ -474,3 +477,148 @@ async def test_json_storage_indented_output_readable(tmp_path: Path) -> None:
     assert len(rows) == 7
     assert {r["url"] for r in rows} == {f"https://example.com/{i}" for i in range(7)}
     assert await store.count() == 7
+
+
+# ---------------------------------------------------------------------------
+# Third review round
+# ---------------------------------------------------------------------------
+
+
+async def test_robots_fetch_rate_limited_and_cached_once() -> None:
+    """
+    robots.txt must be downloaded through the rate limiter / semaphores and
+    only once per domain even when many workers race on a cold cache.
+    """
+    crawler = AsyncCrawler(
+        respect_robots=True,
+        requests_per_second=1000,
+        min_delay=0,
+        jitter=0,
+        max_retries=0,
+    )
+
+    events: list[str] = []
+    orig_acquire = crawler.rate_limiter.acquire
+
+    async def counting_acquire(domain=None):
+        events.append("rate_acquire")
+        return await orig_acquire(domain)
+
+    async def fake_fetch_robots(url, session=None):
+        events.append("fetch_robots")
+        await asyncio.sleep(0.05)  # widen the race window
+        rp = RobotFileParser()
+        rp.parse([])
+        crawler.robots._parsers["example.com"] = rp
+        return {"domain": "example.com", "ok": True, "text": "", "cached": False}
+
+    crawler.rate_limiter.acquire = counting_acquire
+    crawler.robots.fetch_robots = fake_fetch_robots
+
+    await asyncio.gather(
+        *[crawler._ensure_robots("https://example.com/page") for _ in range(5)]
+    )
+    await crawler.close()
+
+    assert events.count("fetch_robots") == 1, "robots.txt downloaded more than once"
+    assert events.count("rate_acquire") == 1, "robots fetch bypassed the rate limiter"
+    assert events.index("rate_acquire") < events.index("fetch_robots")
+
+
+class _FlakyBufferedStorage(DataStorage):
+    """Mimics real backends: buffers records, first N writes fail, data re-buffered."""
+
+    def __init__(self, fail_writes: int) -> None:
+        self.buffer: list[dict] = []
+        self.written: list[dict] = []
+        self.fail_writes = fail_writes
+
+    async def save(self, data: dict) -> None:
+        self.buffer.append(data)
+        await self.flush()
+
+    async def flush(self) -> None:
+        if not self.buffer:
+            return
+        if self.fail_writes > 0:
+            self.fail_writes -= 1
+            raise IOError("disk full")
+        self.written.extend(self.buffer)
+        self.buffer.clear()
+
+    async def close(self) -> None:
+        await self.flush()
+
+
+async def test_persist_retries_failed_writes() -> None:
+    """A transient write failure must be retried, not just logged and dropped."""
+    storage = _FlakyBufferedStorage(fail_writes=2)
+    crawler = AsyncCrawler(
+        max_concurrent=1,
+        max_depth=0,
+        respect_robots=False,
+        requests_per_second=1000,
+        min_delay=0,
+        jitter=0,
+        max_retries=0,
+        storage=storage,
+    )
+
+    async def fake_parse(url: str):
+        return _page(url)
+
+    with patch.object(crawler, "fetch_and_parse", side_effect=fake_parse):
+        results = await crawler.crawl(
+            start_urls=["https://example.com/"], max_pages=1, max_depth=0
+        )
+    await crawler.close()
+
+    assert len(results) == 1
+    assert [r["url"] for r in storage.written] == ["https://example.com/"]
+    assert crawler._storage_errors == 0, "write succeeded on retry — not an error"
+
+
+def test_crawler_constructible_without_event_loop() -> None:
+    """Day 1 API: AsyncCrawler() must work in plain sync code (no running loop)."""
+    crawler = AsyncCrawler(max_concurrent=2, respect_robots=False)
+    assert crawler._session is None  # created lazily on first use
+
+    async def use_and_close() -> None:
+        session = await crawler._ensure_session()
+        assert not session.closed
+        await crawler.close()
+        with pytest.raises(RuntimeError):
+            await crawler._ensure_session()
+
+    asyncio.run(use_and_close())
+
+
+def test_cli_sitemap_only_does_not_add_default_start_url(tmp_path: Path) -> None:
+    parser = build_parser()
+
+    # --sitemap alone: no implicit https://example.com
+    args = parser.parse_args(["--sitemap", "https://site.example/sitemap.xml"])
+    cfg = resolve_cli_config(args)
+    assert cfg["start_urls"] == []
+    assert cfg["sitemaps"] == ["https://site.example/sitemap.xml"]
+
+    # --urls still wins
+    args = parser.parse_args(
+        ["--urls", "https://a.example", "--sitemap", "https://site.example/sitemap.xml"]
+    )
+    assert resolve_cli_config(args)["start_urls"] == ["https://a.example"]
+
+    # no flags at all: default start URL is kept (demo behaviour)
+    assert resolve_cli_config(parser.parse_args([]))["start_urls"] == [
+        "https://example.com"
+    ]
+
+    # config file with explicit start_urls + --sitemap: file URLs are honoured
+    cfg_file = tmp_path / "cfg.json"
+    cfg_file.write_text(
+        json.dumps({"start_urls": ["https://b.example"]}), encoding="utf-8"
+    )
+    args = parser.parse_args(
+        ["--config", str(cfg_file), "--sitemap", "https://site.example/sitemap.xml"]
+    )
+    assert resolve_cli_config(args)["start_urls"] == ["https://b.example"]

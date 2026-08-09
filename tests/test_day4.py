@@ -129,8 +129,8 @@ async def test_delays_applied_before_request() -> None:
         calls.append(time.monotonic())
         return FakeResp()
 
-    assert crawler._session is not None
-    with patch.object(crawler._session, "get", side_effect=fake_get):
+    session = await crawler._ensure_session()  # lazy session: create explicitly
+    with patch.object(session, "get", side_effect=fake_get):
         await crawler.fetch_url_detailed("https://example.com/1")
         await crawler.fetch_url_detailed("https://example.com/2")
 

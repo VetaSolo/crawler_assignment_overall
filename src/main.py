@@ -60,6 +60,7 @@ from utils import (
     is_valid_http_url,
     load_config,
     normalize_url,
+    read_config_file,
     setup_logging,
     timer,
 )
@@ -1862,23 +1863,18 @@ class AsyncCrawler:
             connect=connect_timeout,
             sock_read=read_timeout,
         )
-        connector = aiohttp.TCPConnector(
-            limit=max_concurrent,
-            limit_per_host=max_per_domain,
-            ttl_dns_cache=300,
-        )
-        self._session: Optional[aiohttp.ClientSession] = aiohttp.ClientSession(
-            timeout=self._base_timeout,
-            connector=connector,
-            raise_for_status=False,
-            headers={"User-Agent": user_agent},
-        )
+        self._max_per_domain = max_per_domain
+        # The ClientSession is created lazily on first use so AsyncCrawler can
+        # be constructed outside a running event loop (plain sync code).
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._closed = False
 
         self.visited_urls: set[str] = set()
         self.failed_urls: dict[str, str] = {}
         self.processed_urls: dict[str, dict] = {}
         self.queue = CrawlerQueue()
         self._domain_errors: dict[str, int] = {}
+        self._robots_locks: dict[str, asyncio.Lock] = {}
         self._crawl_start: float = 0.0
         self._pages_done: int = 0
         self._pages_reserved: int = 0
@@ -1902,13 +1898,46 @@ class AsyncCrawler:
             return random.choice(self.user_agents)
         return self.user_agent
 
+    def _make_session(self) -> aiohttp.ClientSession:
+        connector = aiohttp.TCPConnector(
+            limit=self.max_concurrent,
+            limit_per_host=self._max_per_domain,
+            ttl_dns_cache=300,
+        )
+        return aiohttp.ClientSession(
+            timeout=self._base_timeout,
+            connector=connector,
+            raise_for_status=False,
+            headers={"User-Agent": self.user_agent},
+        )
+
+    async def _ensure_session(self) -> aiohttp.ClientSession:
+        """Create the shared ClientSession on first use (requires a running loop)."""
+        if self._closed:
+            raise RuntimeError("Crawler session is closed. Create a new AsyncCrawler.")
+        if self._session is None or self._session.closed:
+            self._session = self._make_session()
+        return self._session
+
     async def _ensure_robots(self, url: str, user_agent: Optional[str] = None) -> None:
-        if not self.respect_robots or self._session is None:
+        if not self.respect_robots:
             return
         domain = domain_of(url)
-        agent = _robots_agent_name(user_agent or self.user_agent)
-        if domain not in self.robots._parsers:
-            await self.robots.fetch_robots(url, self._session)
+        if domain in self.robots._parsers:
+            return
+        # Per-domain lock: concurrent workers must not download the same
+        # robots.txt several times while the cache is still empty.
+        lock = self._robots_locks.setdefault(domain, asyncio.Lock())
+        async with lock:
+            if domain in self.robots._parsers:  # filled while we waited
+                return
+            session = await self._ensure_session()
+            # robots.txt is an ordinary request to the domain, so it must obey
+            # the same rate limit and concurrency caps as page fetches.
+            await self.rate_limiter.acquire(domain)
+            async with self.semaphores.acquire(url):
+                await self.robots.fetch_robots(url, session)
+            agent = _robots_agent_name(user_agent or self.user_agent)
             delay = self.robots.get_crawl_delay(url, agent)
             if delay > 0:
                 self.rate_limiter.set_domain_min_delay(domain, delay)
@@ -1930,8 +1959,7 @@ class AsyncCrawler:
 
     async def _fetch_once(self, url: str, *, attempt: int = 0) -> FetchResult:
         """Single attempt (no retries). Used by RetryStrategy."""
-        if self._session is None or self._session.closed:
-            raise RuntimeError("Crawler session is closed. Create a new AsyncCrawler.")
+        session = await self._ensure_session()
 
         url = normalize_url(url)
         domain = domain_of(url)
@@ -1965,7 +1993,7 @@ class AsyncCrawler:
             logger.info("▶️  start fetch: %s (attempt %d)", url, attempt + 1)
             with timer() as t:
                 try:
-                    async with self._session.get(
+                    async with session.get(
                         url, headers=headers, timeout=timeout
                     ) as response:
                         text = await response.text()
@@ -2114,9 +2142,36 @@ class AsyncCrawler:
             return
         try:
             await self.storage.save(standardize_record(page))
+            return
         except Exception as exc:  # noqa: BLE001 — never crash the crawl on I/O
-            self._storage_errors += 1
-            logger.warning("⚠️  storage save failed for %s: %s", page.get("url"), exc)
+            logger.warning(
+                "⚠️  storage save failed for %s: %s — retrying write",
+                page.get("url"),
+                exc,
+            )
+        # Backends keep unwritten records in their buffer on write failure,
+        # so retrying the flush retries the failed write itself.
+        await self._flush_storage_with_retries()
+
+    async def _flush_storage_with_retries(self, retries: int = 3) -> bool:
+        """Flush storage with up to ``retries`` attempts and short backoff."""
+        for attempt in range(1, retries + 1):
+            try:
+                await self.storage.flush()
+                if attempt > 1:
+                    logger.info("💾 storage flush succeeded on attempt %d", attempt)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "⚠️  storage flush failed (attempt %d/%d): %s",
+                    attempt,
+                    retries,
+                    exc,
+                )
+                if attempt < retries:
+                    await asyncio.sleep(0.1 * (2 ** (attempt - 1)))
+        self._storage_errors += 1
+        return False
 
     async def crawl(
         self,
@@ -2160,11 +2215,7 @@ class AsyncCrawler:
         await asyncio.gather(*workers)
 
         if self.storage is not None:
-            try:
-                await self.storage.flush()
-            except Exception as exc:  # noqa: BLE001
-                self._storage_errors += 1
-                logger.warning("⚠️  storage flush failed: %s", exc)
+            await self._flush_storage_with_retries()
 
         results = list(self.processed_urls.values())
         if save_path:
@@ -2290,9 +2341,11 @@ class AsyncCrawler:
             await self._session.close()
             await asyncio.sleep(0.05)
         self._session = None
+        self._closed = True
         logger.info("Session closed")
 
     async def __aenter__(self) -> "AsyncCrawler":
+        await self._ensure_session()
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -2614,7 +2667,7 @@ class AdvancedCrawler:
     async def _seed_from_sitemaps(self, sitemap_urls: Sequence[str]) -> list[str]:
         if not sitemap_urls:
             return []
-        session = self.crawler._session
+        session = await self.crawler._ensure_session()
         found: list[str] = []
         for sm in sitemap_urls:
             # Prefer shared crawler session; SitemapParser can open its own if needed.
@@ -2735,12 +2788,20 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-async def async_main(argv: Optional[Sequence[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
+def resolve_cli_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the effective config from defaults, config file, and CLI flags."""
     cfg = load_config(args.config)
 
     if args.urls:
         cfg["start_urls"] = args.urls
+    elif args.sitemaps:
+        # --sitemap without --urls: never fall back to the default start URL
+        # (https://example.com) — crawl only what the user asked for. URLs
+        # explicitly listed in the config file are still honoured.
+        file_urls = (
+            read_config_file(args.config).get("start_urls") if args.config else None
+        )
+        cfg["start_urls"] = list(file_urls or [])
     if args.sitemaps:
         cfg["sitemaps"] = args.sitemaps
     if args.max_pages is not None:
@@ -2761,6 +2822,12 @@ async def async_main(argv: Optional[Sequence[str]] = None) -> int:
     if args.log_level:
         cfg.setdefault("logging", {})
         cfg["logging"]["level"] = args.log_level
+    return cfg
+
+
+async def async_main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = resolve_cli_config(args)
 
     out_dir = Path(cfg.get("output_dir", "output"))
     out_dir.mkdir(parents=True, exist_ok=True)

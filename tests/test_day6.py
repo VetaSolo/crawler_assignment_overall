@@ -71,9 +71,14 @@ async def test_sqlite_storage_roundtrip(tmp_path: Path) -> None:
 
 async def test_storage_error_does_not_crash_crawl(tmp_path: Path) -> None:
     class BoomStorage(JSONStorage):
-        async def save(self, data: dict) -> None:
-            raise OSError("disk full")
+        """Realistic failure: records buffer fine, but every disk write fails."""
 
+        async def _flush_unlocked(self) -> None:
+            if self._buffer:
+                raise OSError("disk full")
+
+    storage = BoomStorage(tmp_path / "x.jsonl")
+    storage._buffer_size = 1  # force a write attempt on every save
     crawler = AsyncCrawler(
         max_concurrent=1,
         respect_robots=False,
@@ -81,7 +86,7 @@ async def test_storage_error_does_not_crash_crawl(tmp_path: Path) -> None:
         min_delay=0,
         max_retries=0,
         max_depth=0,
-        storage=BoomStorage(tmp_path / "x.jsonl"),
+        storage=storage,
     )
 
     async def fake_parse(url: str):
