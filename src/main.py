@@ -107,36 +107,20 @@ class CrawlerQueue:
         self._heap: list[_QueueItem] = []
         self._counter = itertools.count()
         self._pending: set[str] = set()
-        self._lock = asyncio.Lock()
-        self._not_empty = asyncio.Condition(self._lock)
+        # Event-based signalling lets add_url stay synchronous (per the spec)
+        # while async consumers can still block in get_next(wait=True).
+        self._new_items = asyncio.Event()
 
         self.processed: dict[str, dict] = {}
         self.failed: dict[str, str] = {}
         self.url_depth: dict[str, int] = {}
 
-    async def add_url(self, url: str, priority: int = 0, depth: int = 0) -> bool:
+    def add_url(self, url: str, priority: int = 0, depth: int = 0) -> bool:
         """
         Enqueue ``url`` if it is not already pending/processed/failed.
 
         Returns True if the URL was newly added.
         """
-        async with self._not_empty:
-            if url in self._pending or url in self.processed or url in self.failed:
-                return False
-            item = _QueueItem(
-                sort_key=(-priority, next(self._counter)),
-                url=url,
-                depth=depth,
-                priority=priority,
-            )
-            heapq.heappush(self._heap, item)
-            self._pending.add(url)
-            self.url_depth[url] = depth
-            self._not_empty.notify()
-            return True
-
-    def add_url_sync(self, url: str, priority: int = 0, depth: int = 0) -> bool:
-        """Synchronous helper for tests / simple setups (not concurrency-safe)."""
         if url in self._pending or url in self.processed or url in self.failed:
             return False
         item = _QueueItem(
@@ -148,30 +132,34 @@ class CrawlerQueue:
         heapq.heappush(self._heap, item)
         self._pending.add(url)
         self.url_depth[url] = depth
+        self._new_items.set()
         return True
+
+    # Backward-compatible alias: add_url itself is synchronous now.
+    add_url_sync = add_url
 
     async def get_next(self, *, wait: bool = False, timeout: float | None = None) -> Optional[str]:
         """Pop the next URL. If ``wait`` is True, block until an item appears (or timeout)."""
-        async with self._not_empty:
-            if wait:
-                if timeout is None:
-                    while not self._heap:
-                        await self._not_empty.wait()
-                else:
-                    end = asyncio.get_running_loop().time() + timeout
-                    while not self._heap:
-                        remaining = end - asyncio.get_running_loop().time()
-                        if remaining <= 0:
-                            return None
-                        try:
-                            await asyncio.wait_for(self._not_empty.wait(), timeout=remaining)
-                        except asyncio.TimeoutError:
-                            return None
-            if not self._heap:
-                return None
-            item = heapq.heappop(self._heap)
-            self._pending.discard(item.url)
-            return item.url
+        if wait and not self._heap:
+            loop = asyncio.get_running_loop()
+            deadline = None if timeout is None else loop.time() + timeout
+            while not self._heap:
+                self._new_items.clear()
+                remaining = None if deadline is None else deadline - loop.time()
+                if remaining is not None and remaining <= 0:
+                    return None
+                try:
+                    if remaining is None:
+                        await self._new_items.wait()
+                    else:
+                        await asyncio.wait_for(self._new_items.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    return None
+        if not self._heap:
+            return None
+        item = heapq.heappop(self._heap)
+        self._pending.discard(item.url)
+        return item.url
 
     def mark_processed(self, url: str, result: Optional[dict] = None) -> None:
         self._pending.discard(url)
@@ -300,8 +288,21 @@ class RateLimiter:
         self._last_acquire_at: Optional[float] = None
 
     def set_domain_min_delay(self, domain: str, delay: float) -> None:
-        """Set a per-domain minimum gap (e.g. from robots Crawl-delay)."""
-        self._domain_min_delay[domain.lower()] = max(0.0, float(delay))
+        """
+        Set a per-domain minimum gap (e.g. from robots Crawl-delay).
+
+        Also pushes the domain's next allowed slot forward so the new delay
+        applies to the very next request (e.g. the first page fetched right
+        after robots.txt), not only to requests scheduled later.
+        """
+        key = domain.lower()
+        delay = max(0.0, float(delay))
+        self._domain_min_delay[key] = delay
+        now = time.monotonic()
+        if self.per_domain:
+            self._next_domain[key] = max(self._next_domain[key], now + delay)
+        else:
+            self._next_global = max(self._next_global, now + delay)
 
     async def acquire(self, domain: Optional[str] = None) -> float:
         """
@@ -1500,14 +1501,19 @@ class SitemapParser:
         self.max_urls = max_urls
         self._visited_sitemaps: set[str] = set()
 
-    async def fetch_sitemap(self, sitemap_url: str, session=None) -> list[str]:
+    async def fetch_sitemap(self, sitemap_url: str, session=None, *, fetcher=None) -> list[str]:
         """
         Download ``sitemap_url`` and return all page URLs.
 
         ``session`` is optional — if omitted, a temporary ClientSession is created.
-        Recursively follows sitemap indexes up to ``max_sitemaps``.
+        ``fetcher`` is an optional async callable ``url -> text | None``; when
+        given, every download goes through it (e.g. the crawler's polite fetch
+        pipeline with rate limiting, robots.txt, and retries) and ``session``
+        is ignored. Recursively follows sitemap indexes up to ``max_sitemaps``.
         """
         self._visited_sitemaps.clear()
+        if fetcher is not None:
+            return await self._fetch_recursive(sitemap_url, None, fetcher)
         own_session = session is None
         if own_session:
             session = aiohttp.ClientSession()
@@ -1517,7 +1523,7 @@ class SitemapParser:
             if own_session and session is not None:
                 await session.close()
 
-    async def _fetch_recursive(self, sitemap_url: str, session) -> list[str]:
+    async def _fetch_recursive(self, sitemap_url: str, session, fetcher=None) -> list[str]:
         if sitemap_url in self._visited_sitemaps:
             return []
         if len(self._visited_sitemaps) >= self.max_sitemaps:
@@ -1528,11 +1534,16 @@ class SitemapParser:
         logger.info("🗺️  fetch sitemap: %s", sitemap_url)
 
         try:
-            async with session.get(sitemap_url) as resp:
-                if resp.status >= 400:
-                    logger.warning("⚠️  sitemap HTTP %s for %s", resp.status, sitemap_url)
+            if fetcher is not None:
+                text = await fetcher(sitemap_url)
+                if text is None:
                     return []
-                text = await resp.text()
+            else:
+                async with session.get(sitemap_url) as resp:
+                    if resp.status >= 400:
+                        logger.warning("⚠️  sitemap HTTP %s for %s", resp.status, sitemap_url)
+                        return []
+                    text = await resp.text()
         except Exception as exc:  # noqa: BLE001
             logger.warning("⚠️  sitemap fetch failed %s: %s", sitemap_url, exc)
             return []
@@ -1545,7 +1556,7 @@ class SitemapParser:
                 break
             if len(self._visited_sitemaps) >= self.max_sitemaps:
                 break
-            child_urls = await self._fetch_recursive(child, session)
+            child_urls = await self._fetch_recursive(child, session, fetcher)
             collected.extend(child_urls)
 
         seen: set[str] = set()
@@ -2206,7 +2217,7 @@ class AsyncCrawler:
         for url in start_urls:
             norm = normalize_url(url)
             if self.url_filter.allow(norm):
-                await self.queue.add_url(norm, priority=10, depth=0)
+                self.queue.add_url(norm, priority=10, depth=0)
 
         workers = [
             asyncio.create_task(self._worker(depth_limit, max_pages))
@@ -2309,7 +2320,7 @@ class AsyncCrawler:
                 continue
             if not self.url_filter.allow(norm, from_url=from_url):
                 continue
-            await self.queue.add_url(norm, priority=0, depth=depth)
+            self.queue.add_url(norm, priority=0, depth=depth)
 
     async def _save_results(self, path: str | Path, results: list[dict]) -> None:
         """Persist full standardized crawl pages (+ meta) to JSON."""
@@ -2667,11 +2678,19 @@ class AdvancedCrawler:
     async def _seed_from_sitemaps(self, sitemap_urls: Sequence[str]) -> list[str]:
         if not sitemap_urls:
             return []
-        session = await self.crawler._ensure_session()
+
+        async def polite_fetch(url: str) -> Optional[str]:
+            # Sitemap downloads go through the crawler's full pipeline so they
+            # respect rate limits, robots.txt, retries, and concurrency caps.
+            result = await self.crawler.fetch_url_detailed(url)
+            if not result.ok:
+                logger.warning("⚠️  sitemap fetch failed %s: %s", url, result.error)
+                return None
+            return result.content
+
         found: list[str] = []
         for sm in sitemap_urls:
-            # Prefer shared crawler session; SitemapParser can open its own if needed.
-            urls = await self.sitemap_parser.fetch_sitemap(sm, session)
+            urls = await self.sitemap_parser.fetch_sitemap(sm, fetcher=polite_fetch)
             found.extend(urls)
             logger.info("🗺️  sitemap %s → %d URLs", sm, len(urls))
         seen: set[str] = set()

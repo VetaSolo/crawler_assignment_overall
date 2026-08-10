@@ -18,9 +18,9 @@ pytestmark = pytest.mark.asyncio
 
 async def test_queue_priority_order() -> None:
     q = CrawlerQueue()
-    await q.add_url("https://example.com/low", priority=1, depth=0)
-    await q.add_url("https://example.com/high", priority=10, depth=0)
-    await q.add_url("https://example.com/mid", priority=5, depth=0)
+    q.add_url("https://example.com/low", priority=1, depth=0)
+    q.add_url("https://example.com/high", priority=10, depth=0)
+    q.add_url("https://example.com/mid", priority=5, depth=0)
 
     assert await q.get_next() == "https://example.com/high"
     assert await q.get_next() == "https://example.com/mid"
@@ -30,8 +30,8 @@ async def test_queue_priority_order() -> None:
 
 async def test_queue_no_duplicates_and_stats() -> None:
     q = CrawlerQueue()
-    assert await q.add_url("https://example.com/a", priority=1) is True
-    assert await q.add_url("https://example.com/a", priority=9) is False
+    assert q.add_url("https://example.com/a", priority=1) is True
+    assert q.add_url("https://example.com/a", priority=9) is False
 
     url = await q.get_next()
     assert url == "https://example.com/a"

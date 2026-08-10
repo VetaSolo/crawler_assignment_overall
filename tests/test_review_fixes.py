@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import time
 from pathlib import Path
 from unittest.mock import patch
 from urllib.robotparser import RobotFileParser
@@ -11,13 +13,16 @@ from urllib.robotparser import RobotFileParser
 import pytest
 
 from main import (
+    AdvancedCrawler,
     AsyncCrawler,
+    CrawlerQueue,
     CrawlerStats,
     CSVStorage,
     DataStorage,
     FetchResult,
     FetchStatus,
     JSONStorage,
+    RateLimiter,
     RobotsParser,
     SitemapParser,
     SQLiteStorage,
@@ -622,3 +627,81 @@ def test_cli_sitemap_only_does_not_add_default_start_url(tmp_path: Path) -> None
         ["--config", str(cfg_file), "--sitemap", "https://site.example/sitemap.xml"]
     )
     assert resolve_cli_config(args)["start_urls"] == ["https://b.example"]
+
+
+# ---------------------------------------------------------------------------
+# Fourth review round
+# ---------------------------------------------------------------------------
+
+
+async def test_sitemap_seed_goes_through_crawler_pipeline(tmp_path: Path) -> None:
+    """Sitemap downloads must use the crawler's polite fetch pipeline
+    (rate limiter, robots, retries), not a raw session.get()."""
+    xml = (
+        '<?xml version="1.0"?>'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        "<url><loc>https://site.example/a</loc></url>"
+        "<url><loc>https://site.example/b</loc></url>"
+        "</urlset>"
+    )
+    cfg = {
+        "output_dir": str(tmp_path),
+        "storage": {"json": False, "csv": False, "sqlite": False},
+        "respect_robots": False,
+        "requests_per_second": 1000,
+        "min_delay": 0,
+        "jitter": 0,
+        "max_retries": 0,
+    }
+    adv = AdvancedCrawler(config=cfg)
+    fetched: list[str] = []
+
+    async def fake_detailed(url: str) -> FetchResult:
+        fetched.append(url)
+        return FetchResult(
+            url=url,
+            status=FetchStatus.SUCCESS,
+            content=xml,
+            status_code=200,
+            content_type="application/xml",
+        )
+
+    with patch.object(adv.crawler, "fetch_url_detailed", side_effect=fake_detailed):
+        urls = await adv._seed_from_sitemaps(["https://site.example/sitemap.xml"])
+    await adv.close()
+
+    assert fetched == ["https://site.example/sitemap.xml"]
+    assert urls == ["https://site.example/a", "https://site.example/b"]
+
+
+async def test_crawl_delay_applies_to_very_next_request() -> None:
+    """Crawl-delay parsed from robots.txt must delay the first page request
+    made right after robots.txt, not only later ones."""
+    rl = RateLimiter(requests_per_second=1000, min_delay=0, jitter=0)
+
+    await rl.acquire("example.com")  # the robots.txt request itself
+    rl.set_domain_min_delay("example.com", 0.3)  # Crawl-delay learned afterwards
+
+    t0 = time.monotonic()
+    await rl.acquire("example.com")  # first page request
+    waited = time.monotonic() - t0
+    assert waited >= 0.25, f"first page after robots waited only {waited:.3f}s"
+
+
+async def test_queue_add_url_is_synchronous_and_wakes_waiters() -> None:
+    """Day 3 spec: add_url(url, priority=0) is a plain method, not a coroutine,
+    and it must still wake consumers blocked in get_next(wait=True)."""
+    q = CrawlerQueue()
+    assert not inspect.iscoroutinefunction(q.add_url)
+
+    consumer = asyncio.create_task(q.get_next(wait=True, timeout=2.0))
+    await asyncio.sleep(0.05)  # let the consumer start waiting
+
+    assert q.add_url("https://example.com/x", priority=1) is True  # no await
+    assert await consumer == "https://example.com/x"
+
+    # dedup still works while a URL is pending / after it is marked processed
+    assert q.add_url("https://example.com/y") is True
+    assert q.add_url("https://example.com/y") is False
+    q.mark_processed("https://example.com/x")
+    assert q.add_url("https://example.com/x") is False
